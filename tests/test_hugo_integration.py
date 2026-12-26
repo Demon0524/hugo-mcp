@@ -88,6 +88,24 @@ class HugoIntegrationTest(unittest.TestCase):
         self.assertTrue((trashed / "index.md").is_file())
         self.assertTrue((trashed / "attachment.txt").is_file())
 
+    def test_batch_and_build_never_publish_an_unapproved_edit(self):
+        live = self.seed("current")
+        other = self.seed("other", draft=True)
+        source = live.read_bytes()
+        call = self.server.call_tool
+        base = {"slug": "current", "expected_revision": self.server.sha256_file(live)}
+        revision = call("hugo_create_revision", {**base, "request_id": "new", "content": "Private candidate"})
+        call("hugo_batch_posts", {"items": [self.item(other, "publish")],
+                                  "dry_run": False, "request_id": "batch"})
+        call("hugo_build", {})
+        self.assertEqual(source, live.read_bytes())
+        self.assertIn(b"Original fixture body", self.public_files()["posts/current/index.html"])
+        for data in self.public_files().values():
+            self.assertNotIn(b"Private candidate", data)
+        call("hugo_publish_revision", {**base, "request_id": "approved", "revision_id": revision["revision_id"],
+                                       "expected_edit_revision": revision["edit_revision"]})
+        self.assertIn(b"Private candidate", self.public_files()["posts/current/index.html"])
+
     def test_failed_build_preserves_public_then_same_request_resumes(self):
         path = self.seed("example")
         self.server.call_tool("hugo_build", {})
