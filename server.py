@@ -29,7 +29,7 @@ from typing import Any
 
 import output_build
 
-VERSION = "0.3.0-dev"
+VERSION = "0.3.0"
 SITE_ROOT = Path(os.environ.get("HUGO_SITE_ROOT", "/site")).resolve()
 
 
