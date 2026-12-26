@@ -342,6 +342,26 @@ class MutationTest(unittest.TestCase):
                 self.server.call_tool("hugo_update_draft", {**self.arguments(path), "content": "Unapproved"})
             self.assertEqual(self.files_under(self.root), original)
 
+    def test_revision_rejects_inline_collections_before_writing(self):
+        path = self.seed_post(draft=False)
+        values = ("{color: red}", '[{"color": "red"}]', '[["red"]]', "[red, blue]", "[1, 2] # note")
+        for index, value in enumerate(values):
+            with self.subTest(value=value):
+                self.server.atomic_write(path, f"---\ndraft: false\nparams: {value}\n---\nText")
+                original = self.files_under(self.root)
+                with self.assertRaisesRegex(ValueError, "flat JSON|inline mapping"):
+                    self.server.call_tool("hugo_create_revision", self.arguments(path, f"edit-{index}"))
+                self.assertEqual(self.files_under(self.root), original)
+
+    def test_draft_edit_preserves_quoted_braces_and_flat_json(self):
+        path = self.seed_post()
+        front = {"draft": True, "title": "{example}", "tags": ["[one]", "two, three"]}
+        self.server.atomic_write(path, self.server.render_markdown(front, "Sample"))
+        self.server.call_tool("hugo_update_draft", {**self.arguments(path), "content": "Updated"})
+        saved, _ = self.server.parse_markdown(path, editing=True)
+        for key, value in front.items():
+            self.assertEqual(saved[key], value)
+
     def test_revision_publish_rejects_inline_changes_or_missing_edit_hash(self):
         path = self.seed_post(draft=False)
         edit = self.server.call_tool("hugo_create_revision", self.arguments(path, "private"))

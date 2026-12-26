@@ -97,8 +97,19 @@ def error(code: str, message: str, details: Any | None = None) -> dict[str, Any]
     return result
 
 
-def parse_scalar(value: str) -> Any:
+def parse_scalar(value: str, *, editing: bool = False) -> Any:
     value = value.strip()
+    # A permissive read fallback must never silently change types on write.
+    if editing and value.startswith("{"):
+        raise ValueError("editing does not support an inline mapping")
+    if editing and value.startswith("["):
+        try:
+            items = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError("editing requires a flat JSON array") from exc
+        if any(isinstance(item, (dict, list)) for item in items):
+            raise ValueError("editing requires a flat JSON array")
+        return items
     if value in {"true", "false"}:
         return value == "true"
     if value in {"null", "~"}:
@@ -143,7 +154,7 @@ def parse_markdown(path: Path, *, editing: bool = False) -> tuple[dict[str, Any]
                         or key in front or not value.strip()):
             raise ValueError("editing requires unique flat YAML keys and inline values")
         if sep and not line[0].isspace():
-            front[key.strip()] = parse_scalar(value)
+            front[key.strip()] = parse_scalar(value, editing=editing)
     if editing and "draft" in front and not isinstance(front["draft"], bool):
         raise ValueError("draft must be a YAML boolean")
     return front, body
