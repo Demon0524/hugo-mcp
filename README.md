@@ -171,7 +171,7 @@ python scripts/generate_tools_docs.py
 docker compose config
 ~~~
 
-功能基线从 v0.1.0 开始；当前开发版本为 v0.3.0-dev，后续变更会在 GitHub Releases 中记录。
+当前正式版为 v0.3.0。各版本的变更见 [GitHub Releases](https://github.com/Demon0524/hugo-mcp/releases)。
 
 ## 贡献与发布边界
 
