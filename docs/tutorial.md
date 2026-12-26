@@ -20,7 +20,7 @@ sudo cat /srv/hugo-mcp/token
 
 ## 2. 检查连接
 
-先调用 `initialize`，确认服务返回 `HugoMCP` 和协议版本；再调用 `tools/list`，确认包含 `hugo_batch_posts` 的 13 个工具可见：
+先调用 `initialize`，确认服务返回 `HugoMCP` 和协议版本；再调用 `tools/list`，确认所需的草稿、修订、构建及查询工具可见：
 
 ```bash
 curl -fsS https://example.com/mcp \
@@ -70,7 +70,7 @@ content/posts/example-post/
 
 推荐把“写作”和“上线”分成两个动作：
 
-1. `hugo_create_draft` 创建草稿，或者 `hugo_update_draft` 修改已有文章。
+1. `hugo_create_draft` 创建草稿，或者 `hugo_update_draft` 修改已有草稿。
 2. 读取返回的文章，检查 front matter 和正文。
 3. 需要截图时调用 `hugo_upload_media`，把返回的 `markdown` 字段插入正文。
 4. 确认发布时调用 `hugo_publish_post`，更新服务端的本地输出。
@@ -116,6 +116,28 @@ content/posts/example-post/
 
 发布和撤回会执行 Hugo 构建。构建失败时，服务返回错误，源码可能已经变化；不要继续把失败结果当作已上线处理，也不要用新 ID 重做操作。按下文说明恢复原请求。
 
+### 修订和快照
+
+1. 用 `hugo_get_post` 确认已发布文章的 `post.revision`，作为后续操作的 `expected_revision`。以新请求 ID 调用 `hugo_create_revision`。可选字段包括 title、content、summary、tags、categories 和 date。
+2. 创建结果的 `revision_id` 即创建时的 `request_id`。用 `hugo_get_revision` 传入 slug 和 revision_id，读取正文、front matter、`base_revision` 和 `edit_revision`。当 `stale` 为真时，线上源文件已变化，请读取最新版本并合并到新修订中。
+3. 调用 `hugo_update_revision` 时，将上次读取的 `edit_revision` 作为 `expected_edit_revision`。每次编辑获得新结果，后续操作使用最新的指纹。
+4. 核对待发布修订后才调用 `hugo_publish_revision`。此步骤仅接受已经审核的修订标识、两个指纹和请求 ID，不能夹带新的内容更改。修改发布前不会被其他文章的构建带入公开输出。
+5. `hugo_list_revisions` 传入 slug，按更新时间倒序查询修订与快照。列表只含元数据，`kind` 为 `edit` 或 `snapshot`。可用 `hugo_get_revision` 读取快照，对照当前版本。恢复时将快照 ID 作为 `hugo_create_revision` 的 `restore_from`，在当前文章指纹之上创建新的私有修订。确认差异后仍需独立发布。
+
+以下是发布修订时的工具参数示例。执行前替换占位符。
+
+```json
+{
+  "slug": "example-post",
+  "revision_id": "edit-7",
+  "expected_revision": "<base_revision>",
+  "expected_edit_revision": "<edit_revision>",
+  "request_id": "approve-7"
+}
+```
+
+快照从启用该功能后首次替换已发布正文或撤回时开始记录。只恢复可编辑的正文与元数据，保留当前链接和发布参数。旧版原始备份不自动导入。媒体上传、删除和迁移仍直接操作站点文件，私有修订不隔离附件。
+
 ## 5. 上传和管理媒体
 
 远程 MCP 不能读取调用者电脑上的本地路径，因此图片需要由客户端编码为 Base64 后放入 `data_base64`。服务会校验文件签名、MIME 类型、扩展名和大小；当前只接受 JPEG、PNG、WebP、GIF，单文件默认上限为 5 MiB。
@@ -150,9 +172,9 @@ content/posts/example-post/
 - 如果返回 HTTP 409 `OPERATION_PENDING` 或进程中断，用原请求恢复。错误中的 `details.request_id` 指明应恢复的请求，`details.phase` 标明阶段；`retryable: true` 不代表故障已自动修复。计划会识别已完成的文件步骤并继续构建，即使文章已变为草稿或已经移入回收站，也不要另建请求。
 - 待恢复期间可以读取内容，但其他源码写入和独立 `hugo_build` 会被阻止。先修复磁盘、Hugo 模板等失败原因，再重试原请求。
 - 如果在新操作的预先校验阶段返回 revision mismatch，重新读取并合并变更，再用新 ID 提交。恢复中出现文件状态冲突则需先核对备份和操作记录，不能靠新 ID 绕过。
-- 收到 HTTP 429 时降低调用频率，按 `Retry-After: 60` 等待后用相同请求重试，不要创建重复任务。
+- 收到 HTTP 429 时降低调用频率，按 `Retry-After` 或正文 `error.details.retry_after` 指定的秒数等待后用相同请求重试，不要创建重复任务。
 
-跨文件系统移动中断或外部并发修改可能无法自动恢复，需要人工核对原文件、回收站和备份，不要直接删除恢复记录。当前版本没有单独的 `get_operation` 工具，不能把幂等记录当作远程状态查询接口。幂等文件、审计日志和备份只供服务端运维检查。
+跨文件系统移动中断或外部并发修改可能无法自动恢复，需要人工核对原文件、回收站和备份，不要直接删除恢复记录。使用 `hugo_get_operation` 提交原 `request_id`，返回 `state` 为 `pending`、`complete` 或 `not_found`。只读接口 `hugo_list_pending_operations` 会列出待恢复的操作及阶段。查询不触发恢复，`not_found` 仅表示没有读取到已持久化记录。幂等文件、审计日志和备份只供服务端运维检查。
 
 ## 7. 撤回和删除
 

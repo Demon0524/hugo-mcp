@@ -55,7 +55,8 @@
             "type": "string"
           },
           "slug": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,120}$"
           },
           "content": {
             "type": "string"
@@ -84,7 +85,7 @@
     },
     {
       "name": "hugo_update_draft",
-      "description": "Update a flat post or Page Bundle with optimistic revision checking.",
+      "description": "Edit a draft only. For a published post use hugo_create_revision.",
       "inputSchema": {
         "type": "object",
         "required": [
@@ -99,8 +100,63 @@
           "expected_revision": {
             "type": "string"
           },
-          "title": {
+          "request_id": {
             "type": "string"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "content": {
+            "type": "string"
+          },
+          "categories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "summary": {
+            "type": "string"
+          },
+          "date": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "hugo_create_revision",
+      "description": "Create a private edit of a published post, optionally from its own snapshot. The request_id is the revision_id.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "slug",
+          "expected_revision",
+          "request_id"
+        ],
+        "properties": {
+          "slug": {
+            "type": "string"
+          },
+          "expected_revision": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
           },
           "content": {
             "type": "string"
@@ -123,15 +179,174 @@
           "date": {
             "type": "string"
           },
-          "request_id": {
+          "restore_from": {
+            "type": "string",
+            "pattern": "^snapshot-[0-9a-f]{64}$"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "hugo_list_revisions",
+      "description": "List private edit and snapshot metadata for an existing post.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "slug"
+        ],
+        "properties": {
+          "slug": {
             "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
           }
         }
       }
     },
     {
+      "name": "hugo_get_revision",
+      "description": "Read a private edit or snapshot with both hashes and check if the source has changed.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "slug",
+          "revision_id"
+        ],
+        "properties": {
+          "slug": {
+            "type": "string"
+          },
+          "revision_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "hugo_update_revision",
+      "description": "Edit a private revision, checking both source and edit hashes. Does not build.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "slug",
+          "expected_revision",
+          "request_id",
+          "revision_id",
+          "expected_edit_revision"
+        ],
+        "properties": {
+          "slug": {
+            "type": "string"
+          },
+          "expected_revision": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "revision_id": {
+            "type": "string"
+          },
+          "expected_edit_revision": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "content": {
+            "type": "string"
+          },
+          "categories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "summary": {
+            "type": "string"
+          },
+          "date": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "hugo_publish_revision",
+      "description": "Apply the approved edit to its unchanged published source and build.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "slug",
+          "expected_revision",
+          "request_id",
+          "revision_id",
+          "expected_edit_revision"
+        ],
+        "properties": {
+          "slug": {
+            "type": "string"
+          },
+          "expected_revision": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "revision_id": {
+            "type": "string"
+          },
+          "expected_edit_revision": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "hugo_get_operation",
+      "description": "Read the state and phase of a mutation without exposing private payloads.",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "request_id"
+        ],
+        "properties": {
+          "request_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "hugo_list_pending_operations",
+      "description": "List pending operations. Resume by replaying the original tool, parameters and request_id.",
+      "inputSchema": {
+        "type": "object",
+        "required": [],
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "hugo_publish_post",
-      "description": "Publish a flat post or Page Bundle, rebuild Hugo, and return the new revision.",
+      "description": "Publish a draft, rebuild Hugo, and return the new revision. Cannot publish private edits.",
       "inputSchema": {
         "type": "object",
         "required": [

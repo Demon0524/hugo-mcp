@@ -11,7 +11,7 @@ python -m unittest discover -s tests -v
 docker compose config
 ```
 
-预期结果：Python 无语法错误，生成 13 个工具文档，隔离测试通过，Compose 配置可以解析。
+预期结果：Python 无语法错误，生成 20 个工具文档，隔离测试通过，Compose 配置可以解析。
 
 ## 运行检查
 
@@ -45,6 +45,10 @@ curl -i -X POST http://127.0.0.1:8095/mcp \
 11. `hugo_delete_media`：确认媒体进入返回的 `trash_path`（`trash/<request_id>/media/<slug>/<filename>`），并清理受管理的旧媒体输出。
 12. `hugo_migrate_post_bundle`：确认 flat 文章先备份，再移动为 `index.md`。
 13. `hugo_batch_posts`：确认默认预览不写文件；错误 revision 或重复文章使整批预先校验失败；显式执行后统一构建一次。
+14. 创建私有修订并编辑，确认原文件不变，普通草稿更新和批量发布不能写入该修订。发布其他文章并独立构建，确认公开文件不含修订内容。
+15. 拒绝过期文章或修订指纹，以审核过的版本发布修订，确认更新前的快照可读。尝试跨文恢复必须失败，同文恢复只生成新私有修订。
+16. 构建失败后调用 `hugo_get_operation` 和 `hugo_list_pending_operations`，核对阶段及请求 ID，确认未返回正文或文件计划。修复并重放原操作，确认状态为 `complete`。
+17. 以临时目录中的长文件名、下划线、重名文章和符号链接检查历史标识兼容、精确匹配及拒绝路径越界的行为。
 
 不要在生产文章上执行删除测试；使用隔离的测试站点和独立运行数据目录。
 

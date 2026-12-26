@@ -147,6 +147,232 @@ class MutationTest(unittest.TestCase):
         self.assertEqual(self.files_under(self.server.TRASH_ROOT), trash_before)
         return result
 
+    def test_imported_posts_are_addressable_without_relaxing_new_slugs(self):
+        slugs = ("legacy-" + "x" * 245, "_import_7", "Old_Case")
+        for slug in slugs:
+            path = self.server.POSTS_ROOT / (slug + ".md")
+            self.server.atomic_write(path, self.server.render_markdown(
+                {"title": "Migration", "draft": True}, "Example."
+            ))
+            with self.subTest(slug=slug):
+                result = self.server.call_tool("hugo_get_post", {"slug": slug})
+                self.assertTrue(result["post"]["legacy_slug"])
+                self.assertEqual(result["post"]["slug"], slug)
+                self.server.call_tool("hugo_update_draft", {
+                    **self.arguments(path, "edit-" + str(len(slug))), "content": "Changed."
+                })
+                self.assertEqual(self.server.parse_markdown(path)[1], "Changed.\n")
+                with self.assertRaises(ValueError):
+                    self.server.call_tool("hugo_create_draft", {
+                        "request_id": "create-import", "title": "New", "slug": slug,
+                    })
+        self.assertEqual(len(self.files_under(self.server.BACKUP_ROOT)), len(slugs))
+
+    def test_post_lookup_skips_symlinks_and_rejects_ambiguous_ids(self):
+        external = self.root / "outside"
+        self.server.atomic_write(external / "index.md", "Not a post")
+        (self.server.POSTS_ROOT / "_fake").symlink_to(external, target_is_directory=True)
+        (self.server.POSTS_ROOT / "_fakefile.md").symlink_to(external / "index.md")
+        self.assertEqual(self.server.call_tool("hugo_list_posts", {})["total"], 0)
+        for slug in ("_fake", "_fakefile"):
+            with self.assertRaises(FileNotFoundError):
+                self.server.call_tool("hugo_get_post", {"slug": slug})
+        for slug in ("..", "../outside", "dir/post", "dir\\post", " space"):
+            with self.assertRaises(ValueError):
+                self.server.call_tool("hugo_get_post", {"slug": slug})
+        self.seed_post("duplicate")
+        other = self.seed_post("other")
+        self.server.atomic_write(other, self.server.render_markdown({"slug": "duplicate"}, "Fixture"))
+        with self.assertRaisesRegex(ValueError, "multiple"):
+            self.server.call_tool("hugo_get_post", {"slug": "duplicate"})
+
+    def test_published_posts_cannot_be_changed_by_draft_or_batch_publish(self):
+        live = self.seed_post(draft=False)
+        draft = self.seed_post("other")
+        before = self.files_under(self.root)
+        for tool, arguments in (
+            ("hugo_update_draft", {**self.arguments(live), "content": "Unapproved"}),
+            ("hugo_publish_post", self.arguments(live)),
+            ("hugo_create_revision", self.arguments(draft)),
+            ("hugo_batch_posts", {"items": [self.batch_item(draft, "publish"), self.batch_item(live, "publish")],
+                                  "dry_run": False, "request_id": "batch-live"}),
+        ):
+            with self.subTest(tool=tool), self.assertRaises(ValueError):
+                self.server.call_tool(tool, arguments)
+        self.assertEqual(self.files_under(self.root), before)
+
+    def test_revision_edits_require_both_hashes_and_recover_after_restart(self):
+        path = self.seed_post(draft=False)
+        original = self.files_under(self.site)
+        create = {**self.arguments(path, "new-edit"), "content": "Private changes"}
+        revision = self.server.call_tool("hugo_create_revision", create)
+        self.assertEqual(revision, self.server.call_tool("hugo_create_revision", create))
+        get = {"revision_id": revision["revision_id"], "slug": "sample-post"}
+        edit = self.server.call_tool("hugo_get_revision", get)
+        self.assertFalse(edit["stale"])
+        self.assertEqual(edit["content"], "Private changes")
+        self.assertEqual(revision["edit_revision"], edit["edit_revision"])
+        expected = {**self.arguments(path, "edit-more"), **get, "expected_edit_revision": edit["edit_revision"]}
+        updated = self.server.call_tool("hugo_update_revision", {**expected, "title": 'A "quoted" title'})
+        self.assertNotEqual(revision["edit_revision"], updated["edit_revision"])
+        self.assertEqual(self.files_under(self.site), original)
+
+        for action in ("hugo_publish_revision", "hugo_update_revision"):
+            with self.assertRaisesRegex(ValueError, "private revision mismatch"):
+                self.server.call_tool(action, {**expected, "request_id": "stale-edit"})
+        publish = {**expected, "request_id": "approve-edit", "expected_edit_revision": updated["edit_revision"]}
+        with self.assertRaisesRegex(ValueError, "revision mismatch"):
+            self.server.call_tool("hugo_publish_revision", {**publish, "expected_revision": "outdated"})
+        self.assertEqual(self.files_under(self.site), original)
+        self.fail_build("hugo_publish_revision", publish)
+        status = self.server.call_tool("hugo_get_operation", {"request_id": "approve-edit"})
+        self.assertEqual(status, {"request_id": "approve-edit", "tool": "hugo_publish_revision",
+                                  "phase": "build", "state": "pending"})
+        self.assertEqual(self.server.call_tool("hugo_list_pending_operations", {}),
+                         {"operations": [status], "total": 1})
+        result = self.retry_after_restart("hugo_publish_revision", publish)
+        self.assertEqual(result["action"], "published_revision")
+        self.assertEqual(self.server.call_tool("hugo_list_pending_operations", {})["total"], 0)
+        self.assertEqual(self.server.call_tool("hugo_get_operation", {"request_id": "approve-edit"})["state"],
+                         "complete")
+        self.assertEqual(self.server.call_tool("hugo_get_operation", {"request_id": "unknown"})["state"],
+                         "not_found")
+        self.assertEqual(self.server.parse_markdown(path)[1], "Private changes\n")
+        self.assertEqual(self.server.parse_markdown(path)[0]["title"], 'A "quoted" title')
+        self.assertTrue(self.server.call_tool("hugo_get_revision", get)["stale"])
+        self.assertIn(original["content/posts/sample-post/index.md"], self.files_under(self.server.BACKUP_ROOT).values())
+        self.assertNotIn("Private changes", self.server.AUDIT_LOG.read_text())
+
+    def test_revision_never_rebases_implicitly_or_crosses_post_boundaries(self):
+        post = self.seed_post(draft=False)
+        other = self.seed_post("other", draft=False)
+        result = self.server.call_tool("hugo_create_revision", self.arguments(post, "branch"))
+        self.server.atomic_write(post, self.server.render_markdown({"draft": False}, "Externally changed"))
+        original = self.files_under(self.root)
+        for path, error in ((post, ValueError), (other, FileNotFoundError)):
+            with self.assertRaises(error):
+                self.server.call_tool("hugo_publish_revision", {
+                    **self.arguments(path), "revision_id": "branch", "expected_edit_revision": result["edit_revision"],
+                })
+        with self.assertRaises(ValueError):
+            self.server.call_tool("hugo_get_revision", {"slug": "sample-post", "revision_id": "../private"})
+        self.assertEqual(self.files_under(self.root), original)
+
+    def test_private_revision_rejects_symlink_and_restores_interrupted_write(self):
+        path = self.seed_post(draft=False, bundle=False)
+        args = {**self.arguments(path, "edit"), "content": "Never served"}
+        root = self.server.REVISION_ROOT
+        root.symlink_to(self.site, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            self.server.call_tool("hugo_create_revision", args)
+        root.unlink()
+        real_write = self.server.atomic_write_bytes
+
+        def interrupted(target, data):
+            real_write(target, data)
+            raise OSError("fixture failure")
+
+        with mock.patch.object(self.server, "atomic_write_bytes", side_effect=interrupted):
+            with self.assertRaises(self.server.RetryableMutationError):
+                self.server.call_tool("hugo_create_revision", args)
+        self.server = self.load_server()
+        with mock.patch.object(self.server, "build_site") as build:
+            edit = self.server.call_tool("hugo_create_revision", args)
+            build.assert_not_called()
+        self.assertEqual(edit["revision_id"], "edit")
+        self.assertNotIn("Never served", path.read_text())
+
+    def test_snapshot_restore_creates_only_a_private_edit_of_the_same_article(self):
+        path = self.seed_post(draft=False, bundle=False)
+        other = self.seed_post("different", draft=False)
+        call = self.server.call_tool
+        edit = call("hugo_create_revision", {**self.arguments(path, "candidate"), "content": "Revised"})
+        with mock.patch.object(self.server, "ensure_output_baseline"), mock.patch.object(
+            self.server, "build_site", return_value=BUILD_RESULT
+        ):
+            call("hugo_publish_revision", {**self.arguments(path, "approve"), "revision_id": "candidate",
+                                          "expected_edit_revision": edit["edit_revision"]})
+            call("hugo_migrate_post_bundle", self.arguments(path, "migrate"))
+        path = self.server.bundle_post_path("sample-post")
+        self.assertEqual(self.server.parse_markdown(path)[1], "Revised\n")
+        source = self.files_under(self.site)
+        history = call("hugo_list_revisions", {"slug": "sample-post"})
+        self.assertEqual(history["total"], 2)
+        self.assertNotIn("content", json.dumps(history))
+        self.assertEqual(len(call("hugo_list_revisions", {"slug": "sample-post", "limit": 1})["revisions"]), 1)
+        snapshot = next(item for item in history["revisions"] if item["kind"] == "snapshot")
+        revision_id = snapshot["revision_id"]
+        self.assertEqual(call("hugo_list_revisions", {"slug": "different"})["total"], 0)
+        with self.assertRaises(FileNotFoundError):
+            call("hugo_create_revision", {**self.arguments(other), "restore_from": revision_id})
+        with self.assertRaisesRegex(ValueError, "snapshot IDs are read-only"):
+            call("hugo_publish_revision", {**self.arguments(path), "revision_id": revision_id,
+                                           "expected_edit_revision": snapshot["edit_revision"]})
+        with self.assertRaisesRegex(ValueError, "must identify a published snapshot"):
+            call("hugo_create_revision", {**self.arguments(path), "restore_from": "candidate"})
+        with mock.patch.object(self.server, "build_site") as build:
+            reverted = call("hugo_create_revision", {**self.arguments(path, "revert"), "restore_from": revision_id})
+            build.assert_not_called()
+        candidate = call("hugo_get_revision", {"slug": "sample-post", "revision_id": reverted["revision_id"]})
+        self.assertEqual(candidate["kind"], "edit")
+        self.assertFalse(candidate["stale"])
+        self.assertEqual(candidate["content"], "Fixture article body.\n")
+        self.assertEqual(self.files_under(self.site), source)
+
+    def test_deleted_post_history_is_not_exposed_to_a_new_post_at_the_same_path(self):
+        path = self.seed_post(draft=False)
+        call = self.server.call_tool
+        call("hugo_create_revision", {**self.arguments(path, "never-published"), "content": "Unused"})
+        with mock.patch.object(self.server, "ensure_output_baseline"), mock.patch.object(
+            self.server, "build_site", return_value=BUILD_RESULT
+        ):
+            call("hugo_delete_post", self.arguments(path, "delete-original"))
+        call("hugo_create_draft", {"slug": "sample-post", "title": "Second", "request_id": "replace"})
+        self.assertEqual(call("hugo_list_revisions", {"slug": "sample-post"})["total"], 0)
+        with self.assertRaises(FileNotFoundError):
+            call("hugo_get_revision", {"slug": "sample-post", "revision_id": "never-published"})
+        self.assertTrue(any(self.server.REVISION_ROOT.glob("archive/*/*/never-published.json")))
+
+    def test_nested_or_ambiguous_draft_metadata_cannot_bypass_private_edits(self):
+        path = self.seed_post(draft=False)
+        for metadata in ("settings:\n  draft: true", "draft: false\ndraft: true", 'draft: "true"'):
+            self.server.atomic_write(path, "---\ntitle: Sample\n" + metadata + "\n---\nText")
+            original = self.files_under(self.root)
+            with self.subTest(metadata=metadata), self.assertRaises(ValueError):
+                self.server.call_tool("hugo_update_draft", {**self.arguments(path), "content": "Unapproved"})
+            self.assertEqual(self.files_under(self.root), original)
+
+    def test_revision_rejects_inline_collections_before_writing(self):
+        path = self.seed_post(draft=False)
+        values = ("{color: red}", '[{"color": "red"}]', '[["red"]]', "[red, blue]", "[1, 2] # note")
+        for index, value in enumerate(values):
+            with self.subTest(value=value):
+                self.server.atomic_write(path, f"---\ndraft: false\nparams: {value}\n---\nText")
+                original = self.files_under(self.root)
+                with self.assertRaisesRegex(ValueError, "flat JSON|inline mapping"):
+                    self.server.call_tool("hugo_create_revision", self.arguments(path, f"edit-{index}"))
+                self.assertEqual(self.files_under(self.root), original)
+
+    def test_draft_edit_preserves_quoted_braces_and_flat_json(self):
+        path = self.seed_post()
+        front = {"draft": True, "title": "{example}", "tags": ["[one]", "two, three"]}
+        self.server.atomic_write(path, self.server.render_markdown(front, "Sample"))
+        self.server.call_tool("hugo_update_draft", {**self.arguments(path), "content": "Updated"})
+        saved, _ = self.server.parse_markdown(path, editing=True)
+        for key, value in front.items():
+            self.assertEqual(saved[key], value)
+
+    def test_revision_publish_rejects_inline_changes_or_missing_edit_hash(self):
+        path = self.seed_post(draft=False)
+        edit = self.server.call_tool("hugo_create_revision", self.arguments(path, "private"))
+        original = self.files_under(self.root)
+        for params in ({}, {"expected_edit_revision": edit["edit_revision"], "content": "Unreviewed"}):
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                self.server.call_tool("hugo_publish_revision", {
+                    **self.arguments(path), "revision_id": "private", **params,
+                })
+            self.assertEqual(self.files_under(self.root), original)
+
     def test_failed_publish_resumes_after_restart_without_rewriting_source(self):
         path = self.seed_post()
         arguments = self.arguments(path)
@@ -333,6 +559,7 @@ class MutationTest(unittest.TestCase):
         self.assertEqual(status, 429)
         self.assertTrue(result["error"]["retryable"])
         self.assertGreater(int(headers["Retry-After"]), 0)
+        self.assertEqual(result["error"]["details"]["retry_after"], int(headers["Retry-After"]))
 
     def test_completed_request_id_is_bound_to_tool_and_arguments(self):
         arguments = {"title": "Sample", "slug": "sample-post", "request_id": "create-001"}

@@ -17,8 +17,15 @@ Git 操作不属于本服务。需要提交到 GitHub 时，由 MCP 客户端另
 | hugo_list_posts | 分页列出文章 | status、query、limit、offset |
 | hugo_get_post | 读取 front matter、正文和 revision | slug |
 | hugo_create_draft | 创建草稿（默认 Page Bundle） | title、request_id，可选 slug、content、categories、tags、bundle |
-| hugo_update_draft | 更新文章 | slug、expected_revision、request_id，以及要修改的字段 |
-| hugo_publish_post | 发布文章并构建 Hugo | slug、expected_revision、request_id |
+| hugo_update_draft | 更新未发布的草稿 | slug、expected_revision、request_id，以及要修改的字段 |
+| hugo_create_revision | 为已发布文章新建私有修订，可从同一篇文章的快照恢复 | slug、expected_revision、request_id，可选 restore_from 与编辑字段 |
+| hugo_list_revisions | 查询修订和快照元数据 | slug，可选 limit、offset |
+| hugo_get_revision | 读取修订或快照 | slug、revision_id |
+| hugo_update_revision | 修改私有修订 | slug、revision_id、expected_revision、expected_edit_revision、request_id 与编辑字段 |
+| hugo_publish_revision | 发布指定修订并构建 | slug、revision_id、expected_revision、expected_edit_revision、request_id |
+| hugo_get_operation | 查询写操作状态 | request_id |
+| hugo_list_pending_operations | 列出待恢复操作 | 无 |
+| hugo_publish_post | 发布草稿并构建 Hugo | slug、expected_revision、request_id |
 | hugo_unpublish_post | 撤回为草稿并构建 Hugo | slug、expected_revision、request_id |
 | hugo_delete_post | 软删除文章并构建 Hugo | slug、expected_revision、request_id |
 | hugo_migrate_post_bundle | 将旧的 flat Markdown 迁移为 Page Bundle | slug、expected_revision、request_id |
@@ -43,11 +50,15 @@ Git 操作不属于本服务。需要提交到 GitHub 时，由 MCP 客户端另
 
 如果 revision 已变化，服务会拒绝写入；重新读取文章后再提交，不要绕过检查。
 
+**编辑已发布文章**时，使用 `hugo_create_revision`、`hugo_get_revision`、`hugo_update_revision` 和 `hugo_publish_revision`。前两项写操作（创建与修改）只保存私有修订。发布需同时匹配文章和修订的最新指纹，并在替换前记录已发布版本的快照。普通草稿更新、普通发布和批量发布都会拒绝已发布文章。详情见[修订和快照](docs/tutorial.md#修订和快照)。
+
+新文章指定的 slug 必须匹配 `^[a-z0-9][a-z0-9-]{0,120}$`。未传 slug 时由标题生成。历史文章的查询支持与实际文件或 front matter 完全一致的标识，允许英文字母、数字、连字符、下划线，最多 255 个字符。文章列表通过 `legacy_slug` 标记不满足新建规则的标识。写入只支持扁平 YAML，数组用单行 JSON，避免嵌套、重复字段及多行值。
+
 批量发布、撤回和删除使用 `hugo_batch_posts`：显式列出最多 50 篇不同文章的 `action`、`slug` 和 `expected_revision`，先用默认的 `dry_run: true` 检查计划，再传 `dry_run: false` 与新的 `request_id` 执行。所有项目在写入前校验，完成源码变更后统一构建一次；首次建立输出清单时可能额外构建一次。预览不是锁定，执行时仍会重新校验 revision。
 
 首次需要构建的源码变更会先私下构建当前源码，为已有公开文件建立输出清单，不修改 `public/`；基线构建失败时源码保持不变。显式调用 `hugo_build` 则会发布当前非草稿内容，不是只读初始化。后续正式构建按清单同步输出并清理不再生成的分页、聚合页、Feed 和媒体。未被清单管理且未在新构建中生成的文件不会删除；建立清单后被外部修改的旧生成文件会保留并返回警告。首次清单采用匹配路径的现有文件哈希，无法识别此前的手工修改，也无法识别当前源码不再生成的历史残留；此类内容仍需人工审查。
 
-构建或文件操作失败可能留下待恢复操作，不代表自动回滚。使用完全相同的请求重试，服务会根据持久化计划继续执行；期间可以读取内容，但其他源码写入和独立的 `hugo_build` 会被阻止。详见[恢复与并发约束](docs/design.md#幂等与恢复)。构建成功只表示服务所在文件系统的输出已更新，不代表远程站点已经上线。
+构建或文件操作失败可能留下待恢复操作，不代表自动回滚。可用 `hugo_get_operation` 或 `hugo_list_pending_operations` 只读查询。使用完全相同的请求重试，服务会根据持久化计划继续执行；期间可以读取内容，但其他源码写入和独立的 `hugo_build` 会被阻止。详见[恢复与并发约束](docs/design.md#幂等与恢复)。构建成功只表示服务所在文件系统的输出已更新，不代表远程站点已经上线。
 
 ## JSON-RPC 示例
 
@@ -160,7 +171,7 @@ python scripts/generate_tools_docs.py
 docker compose config
 ~~~
 
-功能基线从 v0.1.0 开始；当前版本为 v0.2.1，后续变更会在 GitHub Releases 中记录。
+功能基线从 v0.1.0 开始；当前开发版本为 v0.3.0-dev，后续变更会在 GitHub Releases 中记录。
 
 ## 贡献与发布边界
 

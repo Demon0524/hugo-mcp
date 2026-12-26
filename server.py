@@ -29,7 +29,7 @@ from typing import Any
 
 import output_build
 
-VERSION = "0.2.1"
+VERSION = "0.3.0-dev"
 SITE_ROOT = Path(os.environ.get("HUGO_SITE_ROOT", "/site")).resolve()
 
 
@@ -46,6 +46,7 @@ POSTS_ROOT = site_child("HUGO_POSTS_DIR", "content/posts")
 PUBLIC_ROOT = site_child("HUGO_PUBLIC_DIR", "public")
 DATA_ROOT = Path(os.environ.get("HUGO_MCP_DATA_ROOT", "/data")).resolve()
 TRASH_ROOT = DATA_ROOT / "trash"
+REVISION_ROOT = DATA_ROOT / "revisions"
 BACKUP_ROOT = DATA_ROOT / "backups"
 AUDIT_LOG = DATA_ROOT / "audit.jsonl"
 IDEMPOTENCY_ROOT = DATA_ROOT / "idempotency"
@@ -57,6 +58,10 @@ BUILD_TIMEOUT = int(os.environ.get("HUGO_BUILD_TIMEOUT", "120"))
 
 SITE_ROOT_STR = str(SITE_ROOT)
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,120}$")
+# Existing posts may predate the naming rules. Only use these IDs for exact
+# comparisons against enumerated files, never to create a new post.
+EXISTING_SLUG_RE = re.compile(r"[A-Za-z0-9_-]{1,255}")
+SNAPSHOT_RE = re.compile(r"snapshot-[0-9a-f]{64}")
 REQUEST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,120}$")
 MEDIA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,150}$")
 MEDIA_MIME_EXTENSIONS = {
@@ -92,8 +97,19 @@ def error(code: str, message: str, details: Any | None = None) -> dict[str, Any]
     return result
 
 
-def parse_scalar(value: str) -> Any:
+def parse_scalar(value: str, *, editing: bool = False) -> Any:
     value = value.strip()
+    # A permissive read fallback must never silently change types on write.
+    if editing and value.startswith("{"):
+        raise ValueError("editing does not support an inline mapping")
+    if editing and value.startswith("["):
+        try:
+            items = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError("editing requires a flat JSON array") from exc
+        if any(isinstance(item, (dict, list)) for item in items):
+            raise ValueError("editing requires a flat JSON array")
+        return items
     if value in {"true", "false"}:
         return value == "true"
     if value in {"null", "~"}:
@@ -103,28 +119,44 @@ def parse_scalar(value: str) -> Any:
             return json.loads(value)
         except json.JSONDecodeError:
             return [part.strip().strip("\"'") for part in value[1:-1].split(",") if part.strip()]
+    if value.startswith('"') and value.endswith('"'):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            pass
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
         return value[1:-1]
     return value
 
 
-def parse_markdown(path: Path) -> tuple[dict[str, Any], str]:
+def parse_markdown(path: Path, *, editing: bool = False) -> tuple[dict[str, Any], str]:
     text = path.read_text(encoding="utf-8")
     if not text.startswith("---\n"):
+        if editing and text.lstrip().startswith(("+++", "{", "---")):
+            raise ValueError("editing requires flat YAML front matter")
         return {}, text
     end = text.find("\n---", 4)
     if end < 0:
+        if editing:
+            raise ValueError("incomplete YAML front matter")
         return {}, text
     raw = text[4:end]
     body = text[end + 4 :]
+    body = body.removeprefix("\n")
     if body.startswith("\n"):
         body = body[1:]
     front: dict[str, Any] = {}
     for line in raw.splitlines():
-        if not line.strip() or line.lstrip().startswith("#") or ":" not in line:
+        if not line.strip() or line.lstrip().startswith("#"):
             continue
-        key, value = line.split(":", 1)
-        front[key.strip()] = parse_scalar(value)
+        key, sep, value = line.partition(":")
+        if editing and (not sep or not re.fullmatch(r"[A-Za-z0-9_-]+", key)
+                        or key in front or not value.strip()):
+            raise ValueError("editing requires unique flat YAML keys and inline values")
+        if sep and not line[0].isspace():
+            front[key.strip()] = parse_scalar(value, editing=editing)
+    if editing and "draft" in front and not isinstance(front["draft"], bool):
+        raise ValueError("draft must be a YAML boolean")
     return front, body
 
 
@@ -189,19 +221,13 @@ def safe_slug(value: str) -> str:
 def post_path(slug: str) -> Path:
     if not isinstance(slug, str) or not SLUG_RE.fullmatch(slug):
         raise ValueError("slug must contain only lowercase letters, numbers, and hyphens")
-    path = (POSTS_ROOT / f"{slug}.md").resolve()
-    if path.parent != POSTS_ROOT:
-        raise ValueError("invalid slug path")
-    return path
+    return checked_mutation_path(str(POSTS_ROOT / f"{slug}.md"), POSTS_ROOT)
 
 
 def bundle_root(slug: str) -> Path:
     if not isinstance(slug, str) or not SLUG_RE.fullmatch(slug):
         raise ValueError("slug must contain only lowercase letters, numbers, and hyphens")
-    root = (POSTS_ROOT / slug).resolve()
-    if root.parent != POSTS_ROOT:
-        raise ValueError("invalid bundle path")
-    return root
+    return checked_mutation_path(str(POSTS_ROOT / slug), POSTS_ROOT)
 
 
 def bundle_post_path(slug: str) -> Path:
@@ -213,8 +239,18 @@ def is_bundle(path: Path) -> bool:
 
 
 def iter_post_paths() -> list[Path]:
-    paths = list(POSTS_ROOT.glob("*.md"))
-    paths.extend(root / "index.md" for root in POSTS_ROOT.iterdir() if root.is_dir() and (root / "index.md").is_file())
+    if POSTS_ROOT.resolve() != POSTS_ROOT:
+        raise ValueError("post root changed")
+    paths = []
+    for entry in POSTS_ROOT.iterdir():
+        if entry.is_symlink():
+            continue
+        if entry.is_file() and entry.suffix == ".md":
+            paths.append(entry)
+        elif entry.is_dir():
+            child = entry / "index.md"
+            if not child.is_symlink() and child.is_file():
+                paths.append(child)
     return sorted(paths, key=lambda item: item.stat().st_mtime, reverse=True)
 
 
@@ -224,6 +260,7 @@ def post_summary(path: Path) -> dict[str, Any]:
     slug = str(front.get("slug") or default_slug)
     return {
         "slug": slug,
+        "legacy_slug": not bool(SLUG_RE.fullmatch(slug)),
         "path": path.relative_to(SITE_ROOT).as_posix(),
         "bundle": is_bundle(path),
         "title": str(front.get("title") or slug),
@@ -240,23 +277,23 @@ def post_summary(path: Path) -> dict[str, Any]:
 
 
 def find_post(slug: str) -> Path:
-    direct = post_path(slug)
-    bundled = bundle_post_path(slug)
-    matches = [path for path in (direct, bundled) if path.exists()]
+    if not isinstance(slug, str) or not EXISTING_SLUG_RE.fullmatch(slug):
+        raise ValueError("invalid post identifier")
+    matches = []
+    for path in iter_post_paths():
+        physical = path.parent.name if is_bundle(path) else path.stem
+        if physical == slug or parse_markdown(path)[0].get("slug") == slug:
+            matches.append(path)
     if len(matches) > 1:
-        raise RuntimeError(f"multiple posts use slug: {slug}")
+        raise ValueError("multiple posts use this slug or filename")
     if matches:
         return matches[0]
-    for path in iter_post_paths():
-        front, _ = parse_markdown(path)
-        if front.get("slug") == slug:
-            return path
     raise FileNotFoundError(slug)
 
 
 def atomic_write(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    fd, temp_name = tempfile.mkstemp(prefix=".mcp-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
             stream.write(content)
@@ -271,7 +308,7 @@ def atomic_write(path: Path, content: str) -> None:
 
 def atomic_write_bytes(path: Path, content: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    fd, temp_name = tempfile.mkstemp(prefix=".mcp-", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(content)
@@ -383,7 +420,9 @@ def media_path_for_post(path: Path, filename: str) -> Path:
 
 def backup_file(path: Path, label: str) -> Path:
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    target = BACKUP_ROOT / f"{stamp}-{secrets.token_hex(8)}-{label}-{path.name}"
+    # Long imported filenames may already be at the filesystem limit.
+    name = path.name if len(path.name.encode("utf-8")) <= 180 else sha256_file(path) + ".md"
+    target = BACKUP_ROOT / f"{stamp}-{secrets.token_hex(8)}-{label}-{name}"
     shutil.copy2(path, target)
     return target
 
@@ -441,7 +480,7 @@ def list_posts(arguments: dict[str, Any]) -> dict[str, Any]:
 
 def require_revision(path: Path, arguments: dict[str, Any]) -> str:
     expected = arguments.get("expected_revision")
-    if not isinstance(expected, str) or not hmac.compare_digest(expected, sha256_file(path)):
+    if not isinstance(expected, str) or not expected.isascii() or not hmac.compare_digest(expected, sha256_file(path)):
         raise ValueError("revision mismatch; read the post again before changing it")
     return expected
 
@@ -478,9 +517,9 @@ def checked_mutation_path(value: str, root: Path) -> Path:
     return path
 
 
-def write_step(path: Path, content: bytes) -> dict[str, Any]:
-    checked_mutation_path(str(path), POSTS_ROOT)
-    return {"kind": "write", "path": str(path), "before": path_revision(path),
+def write_step(path: Path, content: bytes, *, private: bool = False) -> dict[str, Any]:
+    checked_mutation_path(str(path), REVISION_ROOT if private else POSTS_ROOT)
+    return {"kind": "write_revision" if private else "write", "path": str(path), "before": path_revision(path),
             "after": hashlib.sha256(content).hexdigest(), "content": base64.b64encode(content).decode("ascii")}
 
 
@@ -493,6 +532,149 @@ def move_step(source: Path, target: Path, backup: Path | None = None) -> dict[st
             "before": path_revision(source), "backup": str(backup) if backup else None}
 
 
+def revision_folder(path: Path) -> Path:
+    # Alias and physical ID refer to the same file. A flat post and a bundle
+    # with the same stem must never share a revision store.
+    key = path.relative_to(POSTS_ROOT).as_posix()
+    folder = REVISION_ROOT / hashlib.sha256(key.encode()).hexdigest()
+    return checked_mutation_path(str(folder), REVISION_ROOT)
+
+
+def revision_path(path: Path, revision_id: str) -> Path:
+    if not isinstance(revision_id, str) or not REQUEST_RE.fullmatch(revision_id):
+        raise ValueError("invalid revision_id")
+    return checked_mutation_path(str(revision_folder(path) / f"{revision_id}.json"), REVISION_ROOT)
+
+
+def save_snapshot(path: Path, source_revision: str) -> None:
+    # One immutable snapshot per distinct published Markdown, in addition to
+    # the ordinary raw file backup. A retry never overwrites a snapshot.
+    target = revision_path(path, "snapshot-" + source_revision)
+    front, body = parse_markdown(path)
+    if sha256_file(path) != source_revision:
+        raise ValueError("post changed while making a snapshot")
+    data = json_bytes({"base_revision": source_revision, "frontmatter": front, "content": body})
+    if not target.exists():
+        atomic_write_bytes(target, data)
+    elif target.read_bytes() != data:
+        raise ValueError("existing snapshot differs from the approved source")
+
+
+def move_revisions(spec: dict[str, Any], request_id: str) -> None:
+    # A new article reusing an old path must not inherit the previous history.
+    # A bundle migration, however, moves that history along with the article.
+    path = checked_mutation_path(spec["move_revisions"], POSTS_ROOT)
+    folder = revision_folder(path)
+    if not folder.exists():
+        return
+    if "migrate_to" in spec:
+        target = revision_folder(checked_mutation_path(spec["migrate_to"], POSTS_ROOT))
+    else:
+        target = REVISION_ROOT / "archive" / request_id / folder.name
+        checked_mutation_path(str(target), REVISION_ROOT)
+    if target.exists():
+        raise ValueError("revision destination already exists")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    folder.rename(target)
+
+
+def read_revision(path: Path, revision_id: str) -> dict[str, Any]:
+    candidate = revision_path(path, revision_id)
+    if not candidate.is_file():
+        raise FileNotFoundError("revision not found for post")
+    data = candidate.read_bytes()
+    edit = json.loads(data)
+    return {**edit, "revision_id": revision_id, "edit_revision": hashlib.sha256(data).hexdigest(),
+            "kind": "snapshot" if SNAPSHOT_RE.fullmatch(revision_id) else "edit",
+            "stale": sha256_file(path) != edit["base_revision"]}
+
+
+def list_revisions(path: Path, arguments: dict[str, Any]) -> dict[str, Any]:
+    limit = max(1, min(int(arguments.get("limit", 50)), 200))
+    offset = max(0, int(arguments.get("offset", 0)))
+    paths = [p for p in revision_folder(path).glob("*.json") if not p.is_symlink() and p.is_file()]
+    paths.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    rows = []
+    for candidate in paths[offset:offset + limit]:
+        edit = read_revision(path, candidate.stem)
+        row = {key: edit[key] for key in ("revision_id", "kind", "base_revision", "edit_revision", "stale")}
+        row["updated_at"] = dt.datetime.fromtimestamp(candidate.stat().st_mtime, dt.timezone.utc).isoformat()
+        rows.append(row)
+    return {"revisions": rows, "total": len(paths), "offset": offset, "limit": limit}
+
+
+def edited_content(front: dict[str, Any], body: str, arguments: dict[str, Any]) -> str:
+    for field in ("title", "summary", "date", "content"):
+        if field in arguments and not isinstance(arguments[field], str):
+            raise ValueError(f"{field} must be a string")
+    for field in ("tags", "categories"):
+        if field in arguments and (not isinstance(arguments[field], list)
+                                   or not all(isinstance(v, str) for v in arguments[field])):
+            raise ValueError(f"{field} must be a list of strings")
+    if "title" in arguments and not 1 <= len(arguments["title"].strip()) <= 200:
+        raise ValueError("title must be nonempty and at most 200 characters")
+    for field in ("title", "categories", "tags", "summary", "date"):
+        if field in arguments:
+            front[field] = arguments[field]
+    return arguments.get("content", body)
+
+
+def plan_revision(name: str, path: Path, arguments: dict[str, Any], request_id: str) -> dict[str, Any]:
+    base = require_revision(path, arguments)
+    front, body = parse_markdown(path, editing=True)
+    if front.get("draft", False) is not False:
+        raise ValueError("use hugo_update_draft for a draft")
+    creating = name == "hugo_create_revision"
+    publishing = name == "hugo_publish_revision"
+    revision_id = request_id if creating else arguments.get("revision_id")
+    private = revision_path(path, revision_id)
+    if SNAPSHOT_RE.fullmatch(revision_id):
+        raise ValueError("snapshot IDs are read-only; use restore_from to create an edit")
+    if creating:
+        if private.exists():
+            raise FileExistsError("revision already exists")
+        if "restore_from" in arguments:
+            restored = read_revision(path, arguments["restore_from"])
+            if restored["kind"] != "snapshot":
+                raise ValueError("restore_from must identify a published snapshot")
+            # Never restore a permalink, draft flag or non-editorial metadata.
+            for field in EDIT_FIELDS:
+                if field == "content":
+                    continue
+                if field in restored["frontmatter"]:
+                    front[field] = restored["frontmatter"][field]
+                else:
+                    front.pop(field, None)
+            body = restored["content"]
+    else:
+        edit = read_revision(path, revision_id)
+        if edit["base_revision"] != base:
+            raise ValueError("revision base changed; merge into a new private revision")
+        if edit["edit_revision"] != arguments.get("expected_edit_revision"):
+            raise ValueError("private revision mismatch; read the revision again")
+        front, body = edit["frontmatter"], edit["content"]
+    result = {"revision_id": revision_id, "base_revision": base}
+    if publishing:
+        # Pin the approved bytes in the recoverable intent. A retry never fetches
+        # a potentially newer edit or publishes the contents of another branch.
+        front["lastmod"] = now_iso()
+        front["draft"] = False
+        step = write_step(path, render_markdown(front, body).encode())
+        if step["before"] != base:
+            raise ValueError("revision mismatch; read the post again")
+        step["snapshot"] = True
+        result.update(action="published_revision", edit_revision=edit["edit_revision"])
+    else:
+        body = edited_content(front, body, arguments)
+        data = json_bytes({"base_revision": base, "frontmatter": front, "content": body})
+        step = write_step(private, data, private=True)
+        if step["before"] != (None if creating else edit["edit_revision"]) or sha256_file(path) != base:
+            raise ValueError("revision mismatch; read the post and private revision again")
+        result.update(action="created_revision" if creating else "updated_revision", edit_revision=step["after"])
+    return {"slug": arguments["slug"], "step": step, "result": result, "build_required": publishing,
+            "spec": {"post_path": str(path)} if publishing else {}}
+
+
 def plan_mutation(name: str, arguments: dict[str, Any], request_id: str) -> dict[str, Any]:
     """Validate and plan without touching source, output, backups or trash."""
     needs_build = name not in {"hugo_create_draft", "hugo_update_draft", "hugo_upload_media"}
@@ -500,9 +682,10 @@ def plan_mutation(name: str, arguments: dict[str, Any], request_id: str) -> dict
         title = str(arguments.get("title") or "").strip()
         if not title or len(title) > 200:
             raise ValueError("title is required and must be at most 200 characters")
-        slug = safe_slug(str(arguments.get("slug") or title))
+        slug = arguments["slug"] if "slug" in arguments else safe_slug(title)
         path = bundle_post_path(slug) if bool(arguments.get("bundle", True)) else post_path(slug)
-        if post_path(slug).exists() or bundle_post_path(slug).exists():
+        if (post_path(slug).exists() or bundle_post_path(slug).exists()
+                or any(parse_markdown(entry)[0].get("slug") == slug for entry in iter_post_paths())):
             raise FileExistsError(slug)
         timestamp = str(arguments.get("date") or now_iso())
         front = {"title": title, "date": timestamp, "lastmod": timestamp, "slug": slug, "draft": True,
@@ -510,11 +693,13 @@ def plan_mutation(name: str, arguments: dict[str, Any], request_id: str) -> dict
         body = str(arguments.get("content") or "")
         step = write_step(path, render_markdown(front, body).encode("utf-8"))
         result = {"action": "created"}
-        spec = {"post_path": str(path)}
+        spec = {"post_path": str(path), "move_revisions": str(path)}
     else:
         slug = str(arguments.get("post_slug" if name in {"hugo_upload_media", "hugo_delete_media"} else "slug") or "")
         path = find_post(slug)
         checked_mutation_path(str(path), POSTS_ROOT)
+        if name in REVISION_MUTATIONS:
+            return plan_revision(name, path, arguments, request_id)
         spec = {}
         if name == "hugo_upload_media":
             content, _, filename, role = decode_media(arguments)
@@ -533,33 +718,38 @@ def plan_mutation(name: str, arguments: dict[str, Any], request_id: str) -> dict
         else:
             require_revision(path, arguments)
             if name == "hugo_migrate_post_bundle":
-                if path != post_path(slug):
+                if is_bundle(path) or path.stem != slug:
                     raise ValueError("post is already a page bundle")
-                if bundle_root(slug).exists():
-                    raise FileExistsError(str(bundle_root(slug)))
-                target = bundle_post_path(slug)
+                folder = path.with_suffix("")
+                if folder.exists():
+                    raise FileExistsError(folder.name)
+                target = folder / "index.md"
                 step = move_step(path, target, backup=path)
+                if revision_folder(target).exists():
+                    raise ValueError("bundle destination has a different revision history")
                 result = {"action": "migrated_to_bundle"}
-                spec = {"post_path": str(target)}
+                spec = {"post_path": str(target), "move_revisions": str(path), "migrate_to": str(target)}
             elif name == "hugo_delete_post":
                 source = path.parent if is_bundle(path) else path
                 target = TRASH_ROOT / request_id / source.name
                 step = move_step(source, target, backup=path)
+                spec = {"move_revisions": str(path)}
                 result = {"slug": slug, "trash_path": str(target), "action": "soft_deleted"}
             elif name in {"hugo_update_draft", "hugo_publish_post", "hugo_unpublish_post"}:
-                front, body = parse_markdown(path)
+                front, body = parse_markdown(path, editing=True)
+                was_published = front.get("draft", False) is False
+                if name in {"hugo_update_draft", "hugo_publish_post"} and front.get("draft") is not True:
+                    raise ValueError("already published; use the private revision tools")
                 if name == "hugo_update_draft":
-                    for key in ("title", "categories", "tags", "summary", "date"):
-                        if key in arguments:
-                            front[key] = arguments[key]
-                    if "content" in arguments:
-                        body = str(arguments["content"])
+                    body = edited_content(front, body, arguments)
                     action = "updated"
                 else:
                     front["draft"] = name == "hugo_unpublish_post"
                     action = "unpublished" if front["draft"] else "published"
                 front["lastmod"] = now_iso()
                 step = write_step(path, render_markdown(front, body).encode("utf-8"))
+                if name == "hugo_unpublish_post" and was_published:
+                    step["snapshot"] = True
                 result = {"action": action}
                 spec = {"post_path": str(path)}
             else:
@@ -568,14 +758,17 @@ def plan_mutation(name: str, arguments: dict[str, Any], request_id: str) -> dict
 
 
 def apply_step(step: dict[str, Any], verify_only: bool = False) -> None:
-    path = checked_mutation_path(step["path"], POSTS_ROOT)
+    private = step["kind"] == "write_revision"
+    path = checked_mutation_path(step["path"], REVISION_ROOT if private else POSTS_ROOT)
     current = path_revision(path)
-    if step["kind"] == "write":
+    if step["kind"] == "write" or private:
         if current == step["after"]:
             return
         if verify_only or current != step["before"]:
             raise ValueError("source changed during pending operation; inspect before resuming")
         if path.exists():
+            if step.get("snapshot"):
+                save_snapshot(path, current)
             backup_file(path, "before-mutation")
         atomic_write_bytes(path, base64.b64decode(step["content"], validate=True))
     else:
@@ -602,18 +795,38 @@ def materialize_result(plan: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def ensure_no_pending_request() -> None:
+def operation_status(request_id: str) -> dict[str, Any]:
+    record = previous_request(request_id)
+    if record is None:
+        return {"request_id": request_id, "state": "not_found"}
+    if record.get("journal_version") != 2:
+        return {"request_id": request_id, "state": "complete"}
+    # Do not return private plans, stored mutation arguments, or audit paths.
+    return {"request_id": request_id, "tool": record["name"], "state": record["state"],
+            "phase": record["phase"]}
+
+
+def pending_operations():
     for path in sorted(IDEMPOTENCY_ROOT.glob("*.json")):
-        record = json.loads(path.read_text(encoding="utf-8"))
-        if record.get("journal_version") == 2 and record.get("state") == "pending":
-            raise RetryableMutationError(path.stem, record["phase"],
-                                         f"pending operation {path.stem}; resume it with the same arguments and request_id first")
+        status = operation_status(path.stem)
+        if status["state"] == "pending":
+            yield status
+
+
+def ensure_no_pending_request() -> None:
+    pending = next(pending_operations(), None)
+    if pending:
+        request_id = pending["request_id"]
+        raise RetryableMutationError(request_id, pending["phase"],
+                                     f"pending operation {request_id}; resume it with the same arguments and request_id first")
 
 
 def resume_mutation(request_id: str, record: dict[str, Any]) -> dict[str, Any]:
     try:
         for plan in record["plans"]:
             apply_step(plan["step"], verify_only=record["phase"] != "source")
+            if record["phase"] == "source" and "move_revisions" in plan["spec"]:
+                move_revisions(plan["spec"], request_id)
         if record["phase"] == "source":
             results = [materialize_result(plan) for plan in record["plans"]]
             record["result"] = {"action": "batch_completed", "items": results} if record["batch"] else results[0]
@@ -692,12 +905,54 @@ def mutate(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return resume_mutation(request_id, record)
 
 
+REVISION_MUTATIONS = {"hugo_create_revision", "hugo_update_revision", "hugo_publish_revision"}
+EDIT_FIELDS = {
+    "title": {"type": "string", "minLength": 1, "maxLength": 200},
+    "content": {"type": "string"},
+    "categories": {"type": "array", "items": {"type": "string"}},
+    "tags": {"type": "array", "items": {"type": "string"}},
+    "summary": {"type": "string"},
+    "date": {"type": "string"},
+}
+
+
+def tool(name: str, description: str, required: list[str], *, editable: bool = False) -> dict[str, Any]:
+    properties = {field: {"type": "string"} for field in required}
+    if editable:
+        properties.update(EDIT_FIELDS)
+    if name == "hugo_create_revision":
+        properties["restore_from"] = {"type": "string", "pattern": "^snapshot-[0-9a-f]{64}$"}
+    return {"name": name, "description": description, "inputSchema": {
+        "type": "object", "required": required, "properties": properties, "additionalProperties": False,
+    }}
+
+
+NEW_EDIT = ["slug", "expected_revision", "request_id"]
+EXISTING_EDIT = NEW_EDIT + ["revision_id", "expected_edit_revision"]
+
+
 TOOLS = [
     {"name": "hugo_list_posts", "description": "List Hugo posts and their revisions. Supports flat Markdown and Page Bundles.", "inputSchema": {"type": "object", "properties": {"status": {"type": "string", "enum": ["all", "draft", "publish"]}, "query": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}}},
     {"name": "hugo_get_post", "description": "Read one Hugo post, including Page Bundle media metadata when available.", "inputSchema": {"type": "object", "required": ["slug"], "properties": {"slug": {"type": "string"}}}},
-    {"name": "hugo_create_draft", "description": "Create a draft post. New drafts use a Hugo Page Bundle by default. Requires request_id.", "inputSchema": {"type": "object", "required": ["title", "request_id"], "properties": {"title": {"type": "string"}, "slug": {"type": "string"}, "content": {"type": "string"}, "categories": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "bundle": {"type": "boolean", "default": True}, "request_id": {"type": "string"}}}},
-    {"name": "hugo_update_draft", "description": "Update a flat post or Page Bundle with optimistic revision checking.", "inputSchema": {"type": "object", "required": ["slug", "expected_revision", "request_id"], "properties": {"slug": {"type": "string"}, "expected_revision": {"type": "string"}, "title": {"type": "string"}, "content": {"type": "string"}, "categories": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "summary": {"type": "string"}, "date": {"type": "string"}, "request_id": {"type": "string"}}}},
-    {"name": "hugo_publish_post", "description": "Publish a flat post or Page Bundle, rebuild Hugo, and return the new revision.", "inputSchema": {"type": "object", "required": ["slug", "expected_revision", "request_id"], "properties": {"slug": {"type": "string"}, "expected_revision": {"type": "string"}, "request_id": {"type": "string"}}}},
+    {"name": "hugo_create_draft", "description": "Create a draft post. New drafts use a Hugo Page Bundle by default. Requires request_id.", "inputSchema": {"type": "object", "required": ["title", "request_id"], "properties": {"title": {"type": "string"}, "slug": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,120}$"}, "content": {"type": "string"}, "categories": {"type": "array", "items": {"type": "string"}}, "tags": {"type": "array", "items": {"type": "string"}}, "bundle": {"type": "boolean", "default": True}, "request_id": {"type": "string"}}}},
+    tool("hugo_update_draft", "Edit a draft only. For a published post use hugo_create_revision.",
+         NEW_EDIT, editable=True),
+    tool("hugo_create_revision", "Create a private edit of a published post, optionally from its own snapshot. The request_id is the revision_id.",
+         NEW_EDIT, editable=True),
+    {"name": "hugo_list_revisions", "description": "List private edit and snapshot metadata for an existing post.",
+     "inputSchema": {"type": "object", "required": ["slug"], "properties": {
+         "slug": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}}},
+    tool("hugo_get_revision", "Read a private edit or snapshot with both hashes and check if the source has changed.",
+         ["slug", "revision_id"]),
+    tool("hugo_update_revision", "Edit a private revision, checking both source and edit hashes. Does not build.",
+         EXISTING_EDIT, editable=True),
+    tool("hugo_publish_revision", "Apply the approved edit to its unchanged published source and build.",
+         EXISTING_EDIT),
+    tool("hugo_get_operation", "Read the state and phase of a mutation without exposing private payloads.",
+         ["request_id"]),
+    tool("hugo_list_pending_operations", "List pending operations. Resume by replaying the original tool, parameters and request_id.",
+         []),
+    {"name": "hugo_publish_post", "description": "Publish a draft, rebuild Hugo, and return the new revision. Cannot publish private edits.", "inputSchema": {"type": "object", "required": ["slug", "expected_revision", "request_id"], "properties": {"slug": {"type": "string"}, "expected_revision": {"type": "string"}, "request_id": {"type": "string"}}}},
     {"name": "hugo_unpublish_post", "description": "Move a published post back to draft and rebuild Hugo.", "inputSchema": {"type": "object", "required": ["slug", "expected_revision", "request_id"], "properties": {"slug": {"type": "string"}, "expected_revision": {"type": "string"}, "request_id": {"type": "string"}}}},
     {"name": "hugo_delete_post", "description": "Soft-delete a post or Page Bundle into the private Hugo MCP trash and rebuild Hugo.", "inputSchema": {"type": "object", "required": ["slug", "expected_revision", "request_id"], "properties": {"slug": {"type": "string"}, "expected_revision": {"type": "string"}, "request_id": {"type": "string"}}}},
     {"name": "hugo_migrate_post_bundle", "description": "Move one legacy flat post into content/posts/<slug>/index.md without changing its slug.", "inputSchema": {"type": "object", "required": ["slug", "expected_revision", "request_id"], "properties": {"slug": {"type": "string"}, "expected_revision": {"type": "string"}, "request_id": {"type": "string"}}}},
@@ -710,6 +965,23 @@ TOOLS = [
 
 
 def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(arguments, dict):
+        raise ValueError("tool arguments must be an object")
+    schema = next((tool["inputSchema"] for tool in TOOLS if tool["name"] == name), None)
+    if schema and schema.get("additionalProperties") is False:
+        if set(arguments) - set(schema["properties"]) or set(schema["required"]) - set(arguments):
+            raise ValueError("missing or unsupported tool arguments")
+    if name == "hugo_get_operation":
+        return operation_status(arguments.get("request_id"))
+    if name == "hugo_list_pending_operations":
+        operations = list(pending_operations())
+        return {"operations": operations, "total": len(operations)}
+    if name in {"hugo_get_revision", "hugo_list_revisions"}:
+        with MUTATION_LOCK:
+            path = find_post(str(arguments.get("slug") or ""))
+            if name == "hugo_list_revisions":
+                return list_revisions(path, arguments)
+            return read_revision(path, arguments.get("revision_id"))
     if name == "hugo_list_posts":
         return list_posts(arguments)
     if name == "hugo_get_post":
@@ -723,7 +995,10 @@ def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         path = find_post(str(arguments.get("post_slug") or ""))
         media = list_media_for_post(path)
         return {"post": post_summary(path), "media": media, "total": len(media)}
-    if name in {"hugo_create_draft", "hugo_update_draft", "hugo_publish_post", "hugo_unpublish_post", "hugo_delete_post", "hugo_migrate_post_bundle", "hugo_upload_media", "hugo_delete_media", "hugo_batch_posts"}:
+    if name in REVISION_MUTATIONS or name in {
+        "hugo_create_draft", "hugo_update_draft", "hugo_publish_post", "hugo_unpublish_post", "hugo_delete_post",
+        "hugo_migrate_post_bundle", "hugo_upload_media", "hugo_delete_media", "hugo_batch_posts",
+    }:
         return mutate(name, arguments)
     if name == "hugo_build":
         with MUTATION_LOCK:
@@ -746,7 +1021,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(data)))
         if status == 429:
-            self.send_header("Retry-After", "60")
+            self.send_header("Retry-After", str(payload["error"]["details"]["retry_after"]))
         self.end_headers()
         self.wfile.write(data)
 
@@ -785,7 +1060,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send(404, {"error": error("NOT_FOUND", "Unknown MCP endpoint.")})
             return
         if self._rate_limited():
-            self._send(429, {"error": {**error("RATE_LIMITED", "Too many requests; retry later."), "retryable": True}})
+            limited = error("RATE_LIMITED", "Too many requests; retry later.", {"retry_after": 60})
+            self._send(429, {"error": {**limited, "retryable": True}})
             return
         if not self._authorized():
             self._send(401, {"error": error("UNAUTHORIZED", "A Bearer token is required.")})
